@@ -46,12 +46,17 @@ Rv::Rv(Face& face, KeyChain& keyChain, const Options& options)
 void
 Rv::start()
 {
+  // Do not inherit this application route into longer names. With the default
+  // CHILD_INHERIT flag, BestRoute selects the cost-0 RV face for /rv/alice
+  // ahead of the cost-2048 KITE prefix-announcement nexthop.
   m_registeredPrefix = m_face.setInterestFilter(
     m_options.prefixes[0],
     [this] (const auto&, const auto& interest) { this->onInterest(interest); },
     [] (const auto&, const auto& reason) {
       NDN_THROW(std::runtime_error("Failed to register prefix: " + reason));
-    });
+    },
+    security::SigningInfo(),
+    nfd::ROUTE_FLAGS_NONE);
 }
 
 void
