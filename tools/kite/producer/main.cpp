@@ -110,7 +110,7 @@ main(int argc, char* argv[])
     ("interval,i",         po::value(&interval)->default_value(interval),
                            "Request retransmission interval, in milliseconds")
     ("lifetime,l",         po::value(&lifetime)->default_value(lifetime),
-                           "Request expiration period, in milliseconds")
+                           "Trace lifetime in milliseconds; also the PrefixAnnouncement expiration")
     ("version,V",          "print program version and exit")
     ;
 

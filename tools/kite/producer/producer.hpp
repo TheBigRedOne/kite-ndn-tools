@@ -39,7 +39,7 @@ struct Options
   Name rvPrefix;                         ///< RV prefix to announce under
   PartialName producerSuffix;            ///< producer suffix under rvPrefix
   time::milliseconds interval{1000};     ///< Request retransmission interval
-  time::milliseconds lifetime{1000};     ///< Request expiration period
+  time::milliseconds lifetime{1000};     ///< Trace lifetime and PrefixAnnouncement expiration
 };
 
 /**
@@ -105,6 +105,7 @@ private:
   RegisteredPrefixHandle m_registeredPrefix;
   Scheduler m_scheduler;
   scheduler::ScopedEventId m_nextEvent;
+  uint64_t m_nextSequence = 1;
 };
 
 } // namespace ndn::kite::producer

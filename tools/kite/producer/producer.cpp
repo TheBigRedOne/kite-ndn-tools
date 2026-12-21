@@ -64,9 +64,12 @@ Producer::stop()
 void
 Producer::sendKiteRequest()
 {
+  const uint64_t sequenceNumber = m_nextSequence++;
+
   Request req;
   req.setRvPrefix(m_options.rvPrefix);
   req.setProducerSuffix(m_options.producerSuffix);
+  req.setSequenceNumber(sequenceNumber);
   req.setExpiration(m_options.lifetime);
 
   Interest interest;
@@ -78,6 +81,7 @@ Producer::sendKiteRequest()
     NDN_LOG_WARN("Failed to sign KITE Request for " << producerPrefix() << ": " << e.what());
     return;
   }
+  interest.setInterestLifetime(m_options.lifetime);
 
   NDN_LOG_DEBUG("Sending KITE Request " << interest.getName());
 
