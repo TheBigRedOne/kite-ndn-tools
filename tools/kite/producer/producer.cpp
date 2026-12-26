@@ -32,6 +32,9 @@ namespace ndn::kite::producer {
 
 NDN_LOG_INIT(kite.producer);
 
+// Original KitePullMobile::OnAssociation schedules SendTrace after 10 ms.
+constexpr time::milliseconds ASSOCIATION_REQUEST_DELAY = 10_ms;
+
 Producer::Producer(Face& face, KeyChain& keyChain, const Options& options)
   : m_options(options)
   , m_face(face)
@@ -50,13 +53,19 @@ Producer::start()
       NDN_THROW(std::runtime_error("Failed to register prefix: " + reason));
     });
 
-  sendKiteRequest();
-  scheduleNextRequest();
+  m_isRunning = true;
+
+  if (!m_options.associationDriven) {
+    sendKiteRequest();
+    scheduleNextRequest();
+  }
 }
 
 void
 Producer::stop()
 {
+  m_isRunning = false;
+  m_assocEvent.cancel();
   m_nextEvent.cancel();
   m_registeredPrefix.cancel();
 }
@@ -93,8 +102,29 @@ Producer::sendKiteRequest()
 }
 
 void
+Producer::onAssociation()
+{
+  if (!m_options.associationDriven || !m_isRunning) {
+    return;
+  }
+
+  NDN_LOG_INFO("Association completed; scheduling KITE Request in "
+               << ASSOCIATION_REQUEST_DELAY);
+  m_assocEvent.cancel();
+  m_assocEvent = m_scheduler.schedule(ASSOCIATION_REQUEST_DELAY, [this] {
+    sendKiteRequest();
+    scheduleNextRequest();
+  });
+}
+
+void
 Producer::scheduleNextRequest()
 {
+  m_nextEvent.cancel();
+  if (m_options.interval <= 0_ms) {
+    return;
+  }
+
   m_nextEvent = m_scheduler.schedule(m_options.interval, [this] {
     sendKiteRequest();
     scheduleNextRequest();

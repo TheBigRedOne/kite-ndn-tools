@@ -45,11 +45,12 @@ public:
     , m_producer(m_face, m_keyChain, options)
     , m_signalSet(m_face.getIoContext(), SIGINT)
   {
-    m_signalSet.async_wait([this] (const auto& ec, auto) {
-      if (ec != boost::asio::error::operation_aborted) {
-        m_producer.stop();
-      }
-    });
+#ifdef SIGUSR1
+    if (m_options.associationDriven) {
+      m_signalSet.add(SIGUSR1);
+    }
+#endif
+    this->armSignalWait();
   }
 
   int
@@ -58,7 +59,9 @@ public:
     const auto prefix = Name(m_options.rvPrefix).append(m_options.producerSuffix);
     std::cout << "KITE producer announcing " << prefix
               << " (interval=" << m_options.interval.count() << "ms"
-              << ", lifetime=" << m_options.lifetime.count() << "ms)" << std::endl;
+              << ", lifetime=" << m_options.lifetime.count() << "ms"
+              << ", association-driven=" << (m_options.associationDriven ? "yes" : "no")
+              << ")" << std::endl;
 
     try {
       m_producer.start();
@@ -69,6 +72,27 @@ public:
       return 1;
     }
     return 0;
+  }
+
+private:
+  void
+  armSignalWait()
+  {
+    m_signalSet.async_wait([this] (const auto& ec, int signo) {
+      if (ec) {
+        return;
+      }
+      if (signo == SIGINT) {
+        m_producer.stop();
+        return;
+      }
+#ifdef SIGUSR1
+      if (signo == SIGUSR1) {
+        m_producer.onAssociation();
+        this->armSignalWait();
+      }
+#endif
+    });
   }
 
 private:
@@ -84,11 +108,14 @@ usage(std::ostream& os, std::string_view programName, const po::options_descript
 {
   os << "Usage: " << programName << " [options]\n"
      << "\n"
-     << "Starts a KITE mobile producer. The producer sends a KITE Request to the RV\n"
-     << "(--rv-prefix) every --interval milliseconds, asking the RV to install a\n"
-     << "PrefixAnnouncement for <rv-prefix>/<producer-suffix>. It also serves\n"
-     << "consumer Interests under the same name with an echo-back Data signed by\n"
-     << "its own identity (also <rv-prefix>/<producer-suffix>).\n"
+     << "Starts a KITE mobile producer. By default the producer sends a KITE Request\n"
+     << "to the RV (--rv-prefix) every --interval milliseconds. With\n"
+     << "--wait-for-association, it registers its prefix and waits for SIGUSR1 as an\n"
+     << "association notification, then sends a Request after 10 ms. Periodic refresh\n"
+     << "is scheduled from each actual Request transmission; --interval 0 disables\n"
+     << "periodic refresh in association-driven mode. The producer also serves\n"
+     << "consumer Interests under <rv-prefix>/<producer-suffix> with an echo-back Data\n"
+     << "signed by its own identity.\n"
      << "\n"
      << options;
 }
@@ -101,6 +128,7 @@ main(int argc, char* argv[])
   std::string producerSuffix;
   auto interval = options.interval.count();
   auto lifetime = options.lifetime.count();
+  bool waitForAssociation = false;
 
   po::options_description visibleDesc("Options");
   visibleDesc.add_options()
@@ -108,9 +136,11 @@ main(int argc, char* argv[])
     ("rv-prefix,r",        po::value<std::string>(&rvPrefix), "RV prefix (required)")
     ("producer-suffix,p",  po::value<std::string>(&producerSuffix), "producer suffix (required)")
     ("interval,i",         po::value(&interval)->default_value(interval),
-                           "Request retransmission interval, in milliseconds")
+                           "Request retransmission interval, in milliseconds; 0 disables periodic refresh with --wait-for-association")
     ("lifetime,l",         po::value(&lifetime)->default_value(lifetime),
                            "Trace lifetime in milliseconds; also the PrefixAnnouncement expiration")
+    ("wait-for-association", po::bool_switch(&waitForAssociation),
+                           "wait for SIGUSR1 association notifications before sending Requests")
     ("version,V",          "print program version and exit")
     ;
 
@@ -163,11 +193,13 @@ main(int argc, char* argv[])
     return 2;
   }
 
-  if (interval <= 0) {
-    std::cerr << "ERROR: --interval must be positive" << std::endl;
+  if (interval < 0 || (!waitForAssociation && interval <= 0)) {
+    std::cerr << "ERROR: --interval must be positive"
+              << (waitForAssociation ? " or zero" : "") << std::endl;
     return 2;
   }
   options.interval = time::milliseconds(interval);
+  options.associationDriven = waitForAssociation;
 
   if (lifetime <= 0) {
     std::cerr << "ERROR: --lifetime must be positive" << std::endl;

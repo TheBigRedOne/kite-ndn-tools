@@ -38,8 +38,9 @@ struct Options
 {
   Name rvPrefix;                         ///< RV prefix to announce under
   PartialName producerSuffix;            ///< producer suffix under rvPrefix
-  time::milliseconds interval{1000};     ///< Request retransmission interval
+  time::milliseconds interval{1000};     ///< Request retransmission interval; 0 disables periodic refresh
   time::milliseconds lifetime{1000};     ///< Trace lifetime and PrefixAnnouncement expiration
+  bool associationDriven{false};         ///< Wait for association events before sending Requests
 };
 
 /**
@@ -47,10 +48,15 @@ struct Options
  *
  * On start(), registers an InterestFilter on `<rvPrefix>/<producerSuffix>` so
  * the producer can serve incoming consumer Interests with an echo-back Data
- * signed by its own identity, and immediately sends an initial KITE Request to
- * the RV. The Request is retransmitted every Options::interval milliseconds to
- * keep the reverse-path RIB entry installed by the RV alive across producer
- * mobility events.
+ * signed by its own identity.
+ *
+ * In the default periodic-only mode, start() immediately sends a KITE Request
+ * and retransmits it every Options::interval milliseconds.
+ *
+ * In association-driven mode, start() registers the prefix and waits for
+ * onAssociation(). Each association event schedules a Request after 10 ms.
+ * Periodic refresh, if Options::interval is non-zero, is scheduled from each
+ * actual Request transmission.
  */
 class Producer : noncopyable
 {
@@ -61,20 +67,30 @@ public:
   signal::Signal<Producer, Name> afterReceive;
 
   /**
-   * @brief Register the prefix filter, send the first KITE Request, and start
-   *        the retransmission loop.
+   * @brief Register the prefix filter and, unless association-driven mode is
+   *        enabled, send the first KITE Request and start the retransmission loop.
    * @note Non-blocking; caller must drive face.processEvents().
    */
   void
   start();
 
-  /// Cancel the InterestFilter and stop the retransmission loop.
+  /// Cancel pending association/refresh events, the InterestFilter, and stop.
   void
   stop();
 
   /// Send one KITE Request immediately; does not affect the periodic schedule.
   void
   sendKiteRequest();
+
+  /**
+   * @brief Notify the producer that association with an AP has completed.
+   *
+   * Effective only in association-driven mode after start(). Schedules a KITE
+   * Request after the original 10 ms association delay. A later association
+   * replaces any still-pending association delay.
+   */
+  void
+  onAssociation();
 
 private:
   Name
@@ -105,7 +121,9 @@ private:
   RegisteredPrefixHandle m_registeredPrefix;
   Scheduler m_scheduler;
   scheduler::ScopedEventId m_nextEvent;
+  scheduler::ScopedEventId m_assocEvent;
   uint64_t m_nextSequence = 1;
+  bool m_isRunning = false;
 };
 
 } // namespace ndn::kite::producer
