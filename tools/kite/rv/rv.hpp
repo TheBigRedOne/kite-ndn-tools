@@ -81,12 +81,16 @@ private:
   void
   onValidationFailure(const Interest& interest, const security::ValidationError& error);
 
+  bool
+  handleNegotiation(const Interest& interest);
+
 private:
   const Options& m_options;
   Face& m_face;
   KeyChain& m_keyChain;
   RegisteredPrefixHandle m_registeredPrefix;
   security::ValidatorConfig m_validator;
+  uint64_t m_isn = 0;
 };
 
 } // namespace ndn::kite::rv

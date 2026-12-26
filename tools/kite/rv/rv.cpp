@@ -22,12 +22,16 @@
 
 #include "rv.hpp"
 
+#include <ndn-cxx/encoding/block-helpers.hpp>
 #include <ndn-cxx/kite/ack.hpp>
 #include <ndn-cxx/kite/request.hpp>
 #include <ndn-cxx/prefix-announcement.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/util/logger.hpp>
+#include <ndn-cxx/util/random.hpp>
 
+#include <cstring>
+#include <limits>
 #include <optional>
 
 namespace ndn::kite::rv {
@@ -75,10 +79,52 @@ Rv::onInterest(const Interest& interest)
                        [this] (const auto& i, const auto& e) { this->onValidationFailure(i, e); });
 }
 
+bool
+Rv::handleNegotiation(const Interest& interest)
+{
+  const Name& name = interest.getName();
+  const Name& rvPrefix = m_options.prefixes[0];
+  if (!rvPrefix.isPrefixOf(name) || name.size() <= rvPrefix.size()) {
+    return false;
+  }
+  if (name.at(static_cast<ssize_t>(rvPrefix.size())) != Name::Component("negotiate")) {
+    return false;
+  }
+
+  size_t end = name.size();
+  if (end > 0 && name.at(-1).type() == tlv::ParametersSha256DigestComponent) {
+    --end;
+  }
+  if (end <= rvPrefix.size() + 1) {
+    NDN_LOG_WARN("Malformed negotiation Interest " << name);
+    return true;
+  }
+
+  m_isn = 1 + (ndn::random::getRandomNumberEngine()() % std::numeric_limits<uint32_t>::max());
+
+  Data data(name);
+  data.setFreshnessPeriod(0_ms);
+  data.setContent(ndn::makeBinaryBlock(tlv::Content,
+                                       {reinterpret_cast<const uint8_t*>(&m_isn), sizeof(m_isn)}));
+  try {
+    m_keyChain.sign(data, security::signingByIdentity(rvPrefix));
+    m_face.put(data);
+    NDN_LOG_INFO("Negotiation reply for " << name << ", ISN=" << m_isn);
+  }
+  catch (const std::exception& e) {
+    NDN_LOG_ERROR("Failed to send negotiation Data for " << name << ": " << e.what());
+  }
+  return true;
+}
+
 void
 Rv::onValidationSuccess(const Interest& interest)
 {
-  NDN_LOG_DEBUG("KITE Request verified: " << interest.getName());
+  NDN_LOG_DEBUG("KITE Interest verified: " << interest.getName());
+
+  if (handleNegotiation(interest)) {
+    return;
+  }
 
   std::optional<Request> req;
   try {
@@ -86,6 +132,11 @@ Rv::onValidationSuccess(const Interest& interest)
   }
   catch (const std::invalid_argument& e) {
     NDN_LOG_WARN("Malformed KITE Request " << interest.getName() << ": " << e.what());
+    return;
+  }
+
+  if (req->getSequenceNumber() && *req->getSequenceNumber() < m_isn) {
+    NDN_LOG_ERROR("Invalid sequence number, ignoring " << interest.getName());
     return;
   }
 

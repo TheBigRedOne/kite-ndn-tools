@@ -22,11 +22,15 @@
 
 #include "producer.hpp"
 
+#include <ndn-cxx/encoding/block.hpp>
 #include <ndn-cxx/interest-filter.hpp>
 #include <ndn-cxx/kite/ack.hpp>
 #include <ndn-cxx/kite/request.hpp>
+#include <ndn-cxx/security/interest-signer.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/util/logger.hpp>
+
+#include <cstring>
 
 namespace ndn::kite::producer {
 
@@ -34,6 +38,10 @@ NDN_LOG_INIT(kite.producer);
 
 // Original KitePullMobile::OnAssociation schedules SendTrace after 10 ms.
 constexpr time::milliseconds ASSOCIATION_REQUEST_DELAY = 10_ms;
+// Original StartNegotiation uses InterestLifetime 2000 ms and retries after 1 s.
+constexpr time::milliseconds NEGOTIATION_INTEREST_LIFETIME = 2_s;
+constexpr time::milliseconds NEGOTIATION_RETRY_INTERVAL = 1_s;
+constexpr int TRACE_RETRY_THRESHOLD = 3;
 
 Producer::Producer(Face& face, KeyChain& keyChain, const Options& options)
   : m_options(options)
@@ -54,10 +62,13 @@ Producer::start()
     });
 
   m_isRunning = true;
+  m_negotiationDone = true;
+  if (m_nextSequence == 0) {
+    m_nextSequence = 1;
+  }
 
   if (!m_options.associationDriven) {
-    sendKiteRequest();
-    scheduleNextRequest();
+    sendTrace();
   }
 }
 
@@ -65,8 +76,11 @@ void
 Producer::stop()
 {
   m_isRunning = false;
+  m_negotiationInProgress = false;
   m_assocEvent.cancel();
   m_nextEvent.cancel();
+  m_traceTimeoutEvent.cancel();
+  m_negotiationTimeoutEvent.cancel();
   m_registeredPrefix.cancel();
 }
 
@@ -102,9 +116,27 @@ Producer::sendKiteRequest()
 }
 
 void
+Producer::sendTrace()
+{
+  if (!m_isRunning || !m_negotiationDone || m_nextSequence == 0) {
+    return;
+  }
+
+  sendKiteRequest();
+  scheduleNextRequest();
+  scheduleTraceTimeout();
+}
+
+void
 Producer::onAssociation()
 {
   if (!m_options.associationDriven || !m_isRunning) {
+    return;
+  }
+
+  if (!m_negotiationDone) {
+    NDN_LOG_INFO("Association completed during negotiation; restarting ISN negotiation");
+    startNegotiation();
     return;
   }
 
@@ -112,8 +144,7 @@ Producer::onAssociation()
                << ASSOCIATION_REQUEST_DELAY);
   m_assocEvent.cancel();
   m_assocEvent = m_scheduler.schedule(ASSOCIATION_REQUEST_DELAY, [this] {
-    sendKiteRequest();
-    scheduleNextRequest();
+    sendTrace();
   });
 }
 
@@ -126,9 +157,91 @@ Producer::scheduleNextRequest()
   }
 
   m_nextEvent = m_scheduler.schedule(m_options.interval, [this] {
-    sendKiteRequest();
-    scheduleNextRequest();
+    sendTrace();
   });
+}
+
+void
+Producer::scheduleTraceTimeout()
+{
+  m_traceTimeoutEvent.cancel();
+  m_traceTimeoutEvent = m_scheduler.schedule(m_options.lifetime, [this] {
+    onTraceTimeout();
+  });
+}
+
+void
+Producer::onTraceTimeout()
+{
+  if (!m_isRunning) {
+    return;
+  }
+
+  NDN_LOG_INFO("KITE Request timed out " << (m_nextSequence - 1));
+  m_nextEvent.cancel();
+
+  if (m_traceRetryCnt >= TRACE_RETRY_THRESHOLD) {
+    m_traceRetryCnt = 0;
+    m_nextSequence = 0;
+    m_negotiationDone = false;
+    NDN_LOG_INFO("Starting negotiation after KITE Request timed out 3 times");
+    startNegotiation();
+    return;
+  }
+
+  if (m_nextSequence > 0) {
+    sendTrace();
+  }
+  ++m_traceRetryCnt;
+}
+
+void
+Producer::startNegotiation()
+{
+  if (!m_isRunning || m_negotiationDone) {
+    return;
+  }
+
+  m_negotiationTimeoutEvent.cancel();
+  m_nextEvent.cancel();
+  m_traceTimeoutEvent.cancel();
+
+  Interest interest(negotiationPrefix());
+  interest.setInterestLifetime(NEGOTIATION_INTEREST_LIFETIME);
+  try {
+    security::InterestSigner signer(m_keyChain);
+    signer.makeSignedInterest(interest, security::signingByIdentity(producerPrefix()),
+                              security::InterestSigner::WantNonce |
+                              security::InterestSigner::WantTime);
+  }
+  catch (const std::exception& e) {
+    NDN_LOG_WARN("Failed to sign negotiation Interest for " << producerPrefix()
+                 << ": " << e.what());
+    return;
+  }
+
+  NDN_LOG_INFO("Sending negotiation Interest " << interest.getName());
+  m_negotiationInProgress = true;
+  m_face.expressInterest(
+    interest,
+    [this] (const auto& i, const auto& d) { this->onNegotiationData(i, d); },
+    [this] (const auto& i, const auto& n) { this->onNack(i, n); },
+    [this] (const auto& i) { this->onTimeout(i); });
+
+  m_negotiationTimeoutEvent = m_scheduler.schedule(NEGOTIATION_RETRY_INTERVAL, [this] {
+    onNegotiationTimeout();
+  });
+}
+
+void
+Producer::onNegotiationTimeout()
+{
+  if (!m_isRunning || m_negotiationDone) {
+    return;
+  }
+
+  NDN_LOG_INFO("Negotiation Interest timed out, retrying...");
+  startNegotiation();
 }
 
 void
@@ -157,7 +270,16 @@ Producer::onAck(const Interest& interest, const Data& data)
   try {
     Ack ack(data);
     Request req(interest);
+    if (!req.getSequenceNumber() || *req.getSequenceNumber() != m_nextSequence - 1) {
+      NDN_LOG_INFO("Ignoring stale KITE Ack for " << interest.getName());
+      return;
+    }
+
     NDN_LOG_INFO("Received KITE Ack for " << req.getProducerPrefix());
+    m_traceTimeoutEvent.cancel();
+    m_negotiationTimeoutEvent.cancel();
+    m_negotiationInProgress = false;
+    m_traceRetryCnt = 0;
   }
   catch (const std::exception& e) {
     NDN_LOG_WARN("Malformed KITE Ack for " << interest.getName() << ": " << e.what());
@@ -165,16 +287,42 @@ Producer::onAck(const Interest& interest, const Data& data)
 }
 
 void
+Producer::onNegotiationData(const Interest& interest, const Data& data)
+{
+  if (!m_negotiationInProgress) {
+    NDN_LOG_DEBUG("Negotiation Data received but no negotiation is in process");
+    return;
+  }
+
+  m_negotiationTimeoutEvent.cancel();
+  m_negotiationInProgress = false;
+
+  const Block& content = data.getContent();
+  if (content.value_size() != sizeof(uint64_t)) {
+    NDN_LOG_INFO("Invalid negotiation Data from RV, retrying negotiation...");
+    startNegotiation();
+    return;
+  }
+
+  uint64_t isn = 0;
+  std::memcpy(&isn, content.value(), sizeof(isn));
+  NDN_LOG_INFO("Negotiation done for " << interest.getName() << ", ISN=" << isn);
+  m_negotiationDone = true;
+  m_nextSequence = isn;
+  sendTrace();
+}
+
+void
 Producer::onNack(const Interest& interest, const lp::Nack& nack)
 {
-  NDN_LOG_WARN("KITE Request " << interest.getName()
+  NDN_LOG_WARN("KITE Interest " << interest.getName()
                << " NACKed, reason=" << nack.getReason());
 }
 
 void
 Producer::onTimeout(const Interest& interest)
 {
-  NDN_LOG_DEBUG("KITE Request " << interest.getName() << " timed out");
+  NDN_LOG_DEBUG("KITE Interest " << interest.getName() << " timed out");
 }
 
 } // namespace ndn::kite::producer

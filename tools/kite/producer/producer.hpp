@@ -57,6 +57,10 @@ struct Options
  * onAssociation(). Each association event schedules a Request after 10 ms.
  * Periodic refresh, if Options::interval is non-zero, is scheduled from each
  * actual Request transmission.
+ *
+ * A Request that is not acknowledged within Options::lifetime is retried with
+ * a new sequence number. After three retries, the producer recovers by ISN
+ * negotiation with the RV.
  */
 class Producer : noncopyable
 {
@@ -74,7 +78,7 @@ public:
   void
   start();
 
-  /// Cancel pending association/refresh events, the InterestFilter, and stop.
+  /// Cancel pending association/refresh/timeout events, the InterestFilter, and stop.
   void
   stop();
 
@@ -99,11 +103,32 @@ private:
     return Name(m_options.rvPrefix).append(m_options.producerSuffix);
   }
 
+  Name
+  negotiationPrefix() const
+  {
+    return Name(m_options.rvPrefix).append("negotiate").append(m_options.producerSuffix);
+  }
+
+  void
+  sendTrace();
+
+  void
+  startNegotiation();
+
+  void
+  onTraceTimeout();
+
+  void
+  onNegotiationTimeout();
+
   void
   onInterest(const InterestFilter& filter, const Interest& interest);
 
   void
   onAck(const Interest& interest, const Data& data);
+
+  void
+  onNegotiationData(const Interest& interest, const Data& data);
 
   void
   onNack(const Interest& interest, const lp::Nack& nack);
@@ -114,6 +139,9 @@ private:
   void
   scheduleNextRequest();
 
+  void
+  scheduleTraceTimeout();
+
 private:
   const Options& m_options;
   Face& m_face;
@@ -122,7 +150,12 @@ private:
   Scheduler m_scheduler;
   scheduler::ScopedEventId m_nextEvent;
   scheduler::ScopedEventId m_assocEvent;
+  scheduler::ScopedEventId m_traceTimeoutEvent;
+  scheduler::ScopedEventId m_negotiationTimeoutEvent;
   uint64_t m_nextSequence = 1;
+  int m_traceRetryCnt = 0;
+  bool m_negotiationDone = true;
+  bool m_negotiationInProgress = false;
   bool m_isRunning = false;
 };
 
